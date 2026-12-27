@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama-share</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<section id="login" hidden>
+  <form id="loginForm" class="panel">
+    <h1>llama-share</h1>
+    <label for="token">Admin token</label>
+    <input id="token" type="password" autocomplete="current-password" required>
+    <p class="hint">The installer printed it. On the server it is also in <code>data\config.json</code> as <code>adminToken</code>.</p>
+    <p id="loginError" class="bad" role="alert"></p>
+    <button class="primary">Open</button>
+  </form>
+</section>
+
+<div id="app" hidden>
+  <header>
+    <strong>llama-share</strong>
+    <span id="serverState" class="status"></span>
+    <nav id="tabs">
+      <button data-tab="models">Models</button>
+      <button data-tab="add">Add a model</button>
+      <button data-tab="connect">Connect</button>
+      <button data-tab="server">Server</button>
+    </nav>
+  </header>
+  <p id="banner" class="bad" role="alert" hidden></p>
+  <div id="jobs"></div>
+
+  <main>
+    <section id="tab-models">
+      <div id="modelList"></div>
+      <p id="noModels" class="empty" hidden>No models yet. Use <b>Add a model</b> to download one or point to a file on the server.</p>
+    </section>
+
+    <section id="tab-add" hidden>
+      <div class="panel">
+        <h2>From Hugging Face</h2>
+        <form id="hfForm" class="row">
+          <input id="hfUrl" aria-label="Hugging Face address" placeholder="https://huggingface.co/user/model-GGUF" required>
+          <button class="primary">Find files</button>
+        </form>
+        <p class="hint">Paste a model page, a link to one .gguf file, or <code>user/model-GGUF:Q4_K_M</code>.</p>
+        <div id="hfResult" hidden>
+          <label for="hfFile">File</label>
+          <select id="hfFile"></select>
+          <div id="hfProjectorRow">
+            <label for="hfProjector">Image support (projector)</label>
+            <select id="hfProjector"></select>
+          </div>
+          <button id="hfDownload" class="primary">Download and add</button>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Already on the server</h2>
+        <form id="localForm" class="row">
+          <input id="localPath" aria-label="Path on the server" placeholder="D:\models\model.gguf" required>
+          <button class="primary">Add file</button>
+        </form>
+        <p class="hint">This is a path on the machine that runs the models, not on the device you are using now.</p>
+        <div class="crumbs"><button id="browseUp">Up</button> <span id="browsePath"></span></div>
+        <ul id="browseList"></ul>
+      </div>
+    </section>
+
+    <section id="tab-connect" hidden></section>
+
+    <section id="tab-server" hidden>
+      <div class="panel">
+        <h2>llama-server</h2>
+        <dl id="serverFacts"></dl>
+        <div class="row">
+          <button data-server="start">Start</button>
+          <button data-server="restart">Restart</button>
+          <button data-server="stop">Stop</button>
+        </div>
+      </div>
+      <form id="serverForm" class="panel">
+        <h2>Settings</h2>
+        <div class="grid">
+          <label>Models loaded at once <input id="modelsMax" inputmode="numeric"><small>0 = no limit. The least recently used model makes room.</small></label>
+          <label>GPU memory to keep free (MiB) <input id="memoryMargin" inputmode="numeric"><small>0 = off. Otherwise models are unloaded until the next one fits.</small></label>
+          <label>Hugging Face token <input id="hfToken" type="password" autocomplete="off"><small id="hfTokenHint"></small></label>
+        </div>
+        <button class="primary">Save</button> <button type="button" id="hfTokenClear">Remove token</button>
+        <p class="hint">Changing the first two restarts llama-server.</p>
+      </form>
+      <div class="panel">
+        <h2>Log</h2>
+        <button id="logRefresh">Refresh</button>
+        <pre id="log"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="editor">
+  <form id="editForm" method="dialog">
+    <h2 id="editTitle"></h2>
+    <div class="grid">
+      <label>Name <input id="editId" required><small>What clients ask for.</small></label>
+      <label>Other names <input id="editAliases"><small>Optional, comma separated, e.g. small,chores</small></label>
+      <label class="wide">Image projector file (mmproj) <input id="editMmproj"><small>Optional path on the server.</small></label>
+      <label class="check"><input id="editEnabled" type="checkbox"> Offer this model to clients</label>
+    </div>
+    <div id="editFields"></div>
+    <p id="editError" class="bad" role="alert"></p>
+    <p class="hint">Empty fields use llama.cpp's default. A client can still send its own temperature and similar values with a request. If the model is loaded, saving reloads it and stops any answer it is writing.</p>
+    <div class="row end">
+      <button type="button" id="editCancel">Cancel</button>
+      <button type="submit" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="tester">
+  <form id="testForm" method="dialog">
+    <h2 id="testTitle"></h2>
+    <textarea id="testPrompt" rows="3" aria-label="Prompt">Say hello in one short sentence.</textarea>
+    <pre id="testOut" aria-live="polite"></pre>
+    <div class="row end">
+      <button type="button" id="testClose">Close</button>
+      <button type="submit" class="primary">Send</button>
+    </div>
+  </form>
+</dialog>
+<script src="app.js"></script>
+</body>
+</html>
