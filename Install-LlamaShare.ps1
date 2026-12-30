@@ -131,27 +131,72 @@ function Get-OwnProcess([string]$Dir = $InstallDir) {
     })
 }
 
+function Test-Admin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-ManagerMutex([string]$Dir) {
+    # The manager holds this mutex while it runs (same name as in manager.ps1). Unlike its command
+    # line, it can be noticed from a normal terminal even when the manager runs as administrator.
+    $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($Utf8.GetBytes($Dir.ToLowerInvariant()))
+    $tag = [BitConverter]::ToString($hash, 0, 8) -replace '-'
+    foreach ($name in 'LlamaShare', 'LlamaLan') {
+        try { [Threading.Mutex]::OpenExisting("Global\$name-$tag").Dispose(); return $true }
+        catch [UnauthorizedAccessException] { return $true }   # it exists, but belongs to an elevated process
+        catch { }
+    }
+    return $false
+}
+
+function Test-BinInUse([string]$Dir) {
+    # Windows refuses to open a program or DLL for writing while a process has it loaded.
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $Dir 'bin') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { '.exe', '.dll' -contains $_.Extension })) {
+        try { [IO.File]::Open($f.FullName, 'Open', 'ReadWrite', 'ReadWrite, Delete').Dispose() }
+        catch [IO.IOException] { return $true }
+        catch { }
+    }
+    return $false
+}
+
+function Test-Running([string]$Dir) {
+    # Get-OwnProcess alone is not enough: without administrator rights Windows hides the path and
+    # command line of processes that run as administrator.
+    return ((Test-ManagerMutex $Dir) -or (Test-BinInUse $Dir) -or [bool]@(Get-OwnProcess $Dir))
+}
+
+function Get-StopScript([string]$Dir) {
+    # The same choice of processes as Get-OwnProcess, for an elevated window. The manager goes first.
+    $manager = '-File "{0}"' -f (Join-Path $Dir 'app\manager.ps1').Replace("'", "''")
+    $server = (Join-Path $Dir 'bin\llama-server.exe').Replace("'", "''")
+    return "Get-CimInstance Win32_Process | Where-Object { (`$_.Name -eq 'powershell.exe' -and ([string]`$_.CommandLine).IndexOf('$manager', [StringComparison]::OrdinalIgnoreCase) -ge 0) -or `$_.ExecutablePath -eq '$server' } | " +
+           "Sort-Object Name -Descending | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue }"
+}
+
 function Stop-Existing([string]$Dir = $InstallDir) {
-    if (-not @(Get-OwnProcess $Dir)) { return }
+    if (-not (Test-Running $Dir)) { return }
     Write-Host '  Stopping the running copy...'
+    # Asking the manager itself needs no administrator rights, even when it runs as administrator.
     $file = Join-Path $Dir 'data\config.json'
     if (Test-Path -LiteralPath $file) {
         try { [void](Invoke-Manager (ConvertFrom-Json ([IO.File]::ReadAllText($file, $Utf8))) 'POST' '/api/shutdown') } catch { }
     }
-    for ($i = 0; $i -lt 30 -and @(Get-OwnProcess $Dir); $i++) { Start-Sleep -Milliseconds 500 }
+    for ($i = 0; $i -lt 30 -and (Test-Running $Dir); $i++) { Start-Sleep -Milliseconds 500 }
     foreach ($p in @(Get-OwnProcess $Dir)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 500
-    if (@(Get-OwnProcess $Dir)) { throw 'The running copy could not be stopped. Restart the machine or run this as administrator.' }
+    if ((Test-Running $Dir) -and -not (Test-Admin)) {
+        [void](Invoke-Elevated (Get-StopScript $Dir) 'Stopping the copy that runs as administrator')
+        Start-Sleep -Milliseconds 500
+    }
+    if (Test-Running $Dir) { throw "Files in $(Join-Path $Dir 'bin') are still in use, or the manager is still running. Close every program that uses that folder, or restart the machine, and run this again." }
 }
 
 function Invoke-Elevated([string]$Script, [string]$What) {
     # Runs only this small piece with administrator rights.
-    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $wrapped = "`$ErrorActionPreference='Stop'; try { $Script; exit 0 } catch { Write-Host `$_; Start-Sleep 8; exit 1 }"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped))
     try {
         $o = @{ FilePath = $PowerShell; ArgumentList = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"; Wait = $true; PassThru = $true }
-        if ($admin) { $o.NoNewWindow = $true } else { Write-Host "  $What needs administrator rights. Windows will ask."; $o.Verb = 'RunAs' }
+        if (Test-Admin) { $o.NoNewWindow = $true } else { Write-Host "  $What needs administrator rights. Windows will ask."; $o.Verb = 'RunAs' }
         $p = Start-Process @o
         if ($p.ExitCode -eq 0) { return $true }
     } catch { }
@@ -173,6 +218,27 @@ function Get-TaskScript {
            "`$p = New-ScheduledTaskPrincipal -UserId '$user' -LogonType S4U -RunLevel Limited; " +
            "`$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); " +
            "Register-ScheduledTask -TaskName '$TaskName' -Action `$a -Trigger `$t -Principal `$p -Settings `$s -Force | Out-Null"
+}
+
+function Start-Manager {
+    # From an administrator terminal the manager would inherit those rights. It does not need them,
+    # and a normal terminal could not stop it later. A one-time task starts it with normal rights.
+    if (Test-Admin) {
+        $once = "$TaskName-start-$PID"
+        try {
+            $a = New-ScheduledTaskAction -Execute $PowerShell -Argument $ManagerArgs -WorkingDirectory $InstallDir
+            $p = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+            $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+            [void](Register-ScheduledTask -TaskName $once -Action $a -Principal $p -Settings $s -Force)
+            Start-ScheduledTask -TaskName $once
+            for ($i = 0; $i -lt 20 -and -not (Test-ManagerMutex $InstallDir); $i++) { Start-Sleep -Milliseconds 500 }
+        } catch { }
+        # Removing the task does not stop what it started.
+        Unregister-ScheduledTask -TaskName $once -Confirm:$false -ErrorAction SilentlyContinue
+        if (Test-ManagerMutex $InstallDir) { return }
+        Write-Host '  Could not start with normal rights; starting as administrator instead.'
+    }
+    Start-Process -FilePath $PowerShell -ArgumentList $ManagerArgs -WorkingDirectory $InstallDir -WindowStyle Hidden
 }
 
 function Test-Registered([string]$What) {
@@ -508,8 +574,16 @@ try {
 
     if ($OldDir) { Move-OldInstall }
     Stop-Existing
-    if (Test-Path -LiteralPath $BinDir) { Remove-Item -LiteralPath $BinDir -Recurse -Force }
-    Move-Item -LiteralPath $staging -Destination $BinDir
+    # Renaming works for the whole folder or not at all, so a failure never leaves half of the old build.
+    $oldBin = Join-Path $InstallDir 'bin.old'
+    if (Test-Path -LiteralPath $oldBin) { Remove-Item -LiteralPath $oldBin -Recurse -Force }
+    if (Test-Path -LiteralPath $BinDir) { [IO.Directory]::Move($BinDir, $oldBin) }
+    try { [IO.Directory]::Move($staging, $BinDir) }
+    catch {
+        if (Test-Path -LiteralPath $oldBin) { [IO.Directory]::Move($oldBin, $BinDir) }
+        throw
+    }
+    if (Test-Path -LiteralPath $oldBin) { Remove-Item -LiteralPath $oldBin -Recurse -Force -ErrorAction SilentlyContinue }
 } finally {
     foreach ($d in $staging, $tmp) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
 }
@@ -597,7 +671,7 @@ if (-not $NoStart) {
     foreach ($p in $Port, $GuiPort) {
         if (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { throw "Port $p is already used by another program. Run the installer again with a different -Port or -GuiPort." }
     }
-    Start-Process -FilePath $PowerShell -ArgumentList $ManagerArgs -WorkingDirectory $InstallDir -WindowStyle Hidden
+    Start-Manager
     for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 700
         try { $state = Invoke-Manager $config 'GET' '/api/state'; if ($state.server.state -eq 'running') { break } } catch { }

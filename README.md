@@ -32,7 +32,7 @@ It then starts the server and prints a GUI link and an API key. The manager keep
 | `-NoFirewall` | Leave the firewall alone |
 | `-Uninstall` | Remove it; add `-RemoveData` to also delete settings and downloaded models |
 
-Run the installer again to update llama.cpp. Models, settings and keys are kept. If you used your own `-InstallDir`, give it again.
+Run the installer again to update llama.cpp. Models, settings and keys are kept. If you used your own `-InstallDir`, give it again. A normal terminal is enough: a running copy is stopped first, and Windows only asks for administrator rights if that copy runs as administrator and does not stop by itself.
 
 It changes: the install folder, the models folder, the `LLAMA_CACHE` variable, one Startup shortcut (or one scheduled task) and one firewall rule. Uninstalling leaves `LLAMA_CACHE` in place. Models you added from the models folder can be deleted from disk in the GUI. Turn off sleep on the server, or it will drop off the network.
 
