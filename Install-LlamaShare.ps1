@@ -11,7 +11,8 @@
        none, or you prefer, picks a build for this machine's GPU (override with -Backend).
     2. Downloads the official release from github.com/ggml-org/llama.cpp and checks its SHA-256.
        Also asks for the folder where your models are, or should be downloaded to, and saves it
-       for the whole machine in the LLAMA_CACHE environment variable.
+       for the whole machine in the LLAMA_CACHE environment variable. And it asks whether to run
+       securely, or without an admin token and API key.
     3. Installs the manager (web GUI) and creates an API key and an admin token.
     4. Opens the two ports in Windows Firewall for the local subnet only. This asks for
        administrator rights in a separate window. Skip it with -NoFirewall.
@@ -28,6 +29,9 @@
     Folder of an existing llama.cpp (the one holding llama-server.exe) to use. Skips the question.
 .PARAMETER Download
     Download llama.cpp even if one is already installed. Skips the question.
+.PARAMETER Security
+    On: the GUI needs the admin token and the API needs the API key. Off: neither needs anything,
+    so everyone who can reach the ports has full control. Skips the question.
 .PARAMETER NoEnvironment
     Do not set LLAMA_CACHE.
 .PARAMETER Backend
@@ -48,6 +52,7 @@ param(
     [string]$ModelsDir,
     [string]$LlamaDir,
     [switch]$Download,
+    [ValidateSet('On', 'Off')][string]$Security,
     [switch]$NoEnvironment,
     [ValidateSet('auto', 'cuda13', 'cuda12', 'vulkan', 'rocm', 'sycl', 'cpu')][string]$Backend = 'auto',
     [ValidatePattern('^(b\d+)?$')][string]$Tag = '',
@@ -488,6 +493,20 @@ if ($newModels) {
     if ((Read-Answer '  Add them to the list? (Y/N)' $default) -notmatch '^y') { $newModels = @() }
 }
 
+Write-Step 'Security'
+if (-not $Security) {
+    Write-Host '  Secure:     the web admin panel needs an admin token, and the API needs an API key.'
+    Write-Host '  Not secure: no token or key. Anyone who can reach this machine can use the models, change'
+    Write-Host '              settings, download and delete models, and stop the server.'
+    # An update repeats the earlier choice; installs from before this question were secure.
+    $default = 'Y'; if ($old -and $old.secure -eq $false) { $default = 'N' }
+    do { $pick = Read-Answer '  Run llama-share securely? (Y/N)' $default } until ($pick -match '^(y|yes|n|no)$')
+    $Security = if ($pick -match '^y') { 'On' } else { 'Off' }
+}
+$secure = $Security -eq 'On'
+if ($secure) { Write-Host '  Secure: admin token and API key are required.' }
+else { Write-Host '  Not secure: no admin token or API key is required.' -ForegroundColor Yellow }
+
 if (-not $LlamaDir) {
 Write-Step 'Choosing a llama.cpp build'
 $arch = 'x64'
@@ -615,7 +634,8 @@ if (-not $config) {
 }
 $build = $Tag; $usedBackend = $Backend
 if ($LlamaDir) { $build = 'existing'; $usedBackend = '' }
-$values = @{ bindAddress = $BindAddress; port = $Port; guiPort = $GuiPort; modelsDir = $ModelsDir; build = $build; backend = $usedBackend; llamaDir = "$LlamaDir" }
+# The keys stay in the file without security too, so turning it on again brings the same ones back.
+$values = @{ secure = $secure; bindAddress = $BindAddress; port = $Port; guiPort = $GuiPort; modelsDir = $ModelsDir; build = $build; backend = $usedBackend; llamaDir = "$LlamaDir" }
 foreach ($k in $values.Keys) { $config | Add-Member -NotePropertyName $k -NotePropertyValue $values[$k] -Force }
 if ($newModels) { $config.models = @(@($config.models) + $newModels | Where-Object { $_ }) }
 [IO.File]::WriteAllText($ConfigPath, (ConvertTo-Json -InputObject $config -Depth 8), $Utf8)
@@ -686,7 +706,14 @@ if ($BindAddress -eq '0.0.0.0') {
     $address = $env:COMPUTERNAME
     if ($state -and @($state.server.addresses)) { $address = @($state.server.addresses)[0] }
 }
-$link = "http://${address}:$GuiPort/#token=$($config.adminToken)"
+$link = "http://${address}:$GuiPort/"
+$linkNote = 'No admin token is needed: anyone who can reach this address controls the server.'
+$keyNote = 'not needed (if a program insists on one, type anything)'
+if ($secure) {
+    $link += "#token=$($config.adminToken)"
+    $linkNote = 'Anyone with that link controls the server, so keep it private.'
+    $keyNote = $config.apiKey
+}
 if ($state) {
     $now = @"
 === llama-share is installed and running ===
@@ -711,12 +738,12 @@ $now
 Open the GUI from any computer on your network (Windows, Mac or Linux):
   $link
 
-  Anyone with that link controls the server, so keep it private.
+  $linkNote
 
 For other programs:
   Address (OpenAI style)     http://${address}:$Port/v1
   Address (Anthropic style)  http://${address}:$Port
-  API key                    $($config.apiKey)
+  API key                    $keyNote
 
 Next: add a model in the GUI, then open "Connect" there to use it next to Claude.
 "@

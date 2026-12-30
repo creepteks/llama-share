@@ -12,12 +12,13 @@ Needs 64-bit Windows with PowerShell 5.1, which Windows 10 and 11 include. Copy 
 powershell -ExecutionPolicy Bypass -File .\Install-LlamaShare.ps1
 ```
 
-It asks two things:
+It asks three things:
 
 1. **Which llama.cpp to use.** It looks on `PATH`, in `C:\llama.cpp`, and in winget and scoop folders. You can use one it finds (its programs are copied, the original is not touched) or download the latest official build, chosen for your GPU.
 2. **Where your models are, or should be downloaded to.** The folder is saved system-wide in the `LLAMA_CACHE` environment variable, so other llama.cpp tools use it too. It offers to add the `.gguf` files already there.
+3. **Whether to run securely.** Yes (the default) means the GUI needs an admin token and the API needs an API key. No means neither needs anything; see [Security](#security) first.
 
-It then starts the server and prints a GUI link and an API key. The manager keeps running in the background without a window, so you can close the installer's window and there is nothing else to start. Windows asks for administrator rights to set the variable for all users and to open the firewall.
+It then starts the server and prints a GUI link and, when secure, an API key. The manager keeps running in the background without a window, so you can close the installer's window and there is nothing else to start. Windows asks for administrator rights to set the variable for all users and to open the firewall.
 
 | Option | Meaning |
 |---|---|
@@ -25,6 +26,7 @@ It then starts the server and prints a GUI link and an API key. The manager keep
 | `-ModelsDir D:\models` | Models folder; skips the question |
 | `-LlamaDir C:\llama.cpp` | Use this existing llama.cpp; skips the question |
 | `-Download` | Download even if llama.cpp is already installed |
+| `-Security Off` | Run without admin token and API key; `On` requires them. Skips the question |
 | `-NoEnvironment` | Do not set `LLAMA_CACHE` |
 | `-InstallDir D:\LlamaShare` | Default is `%LOCALAPPDATA%\LlamaShare` |
 | `-Port 8080 -GuiPort 8081` | Model port and GUI port |
@@ -42,7 +44,7 @@ A Mac or Linux machine cannot be the *server* with this installer.
 
 ## 2. Open the GUI
 
-Open the printed link, `http://SERVER:8081/#token=...`, on any computer on the network.
+Open the printed link, `http://SERVER:8081/#token=...`, on any computer on the network. Without security it is just `http://SERVER:8081/`.
 
 - **Add a model:** paste a Hugging Face address, or browse to a `.gguf` file already on the server.
 - **Settings:** context length, temperature and about 30 other values for each model. Saving applies them at once and leaves other models running. While a model is loaded, its card shows the values llama-server reports back.
@@ -59,7 +61,7 @@ On the PC where you use Claude (Python 3.8 or newer; type `python3` on Mac and L
 python .\client\llama_share_client.py setup http://SERVER:8080
 ```
 
-It asks for the API key (GUI, **Connect**) and prints ready-made commands for both options below. It does not change any Claude setting itself.
+It asks for the API key (GUI, **Connect**; add `--no-key` if the server runs without security) and prints ready-made commands for both options below. It does not change any Claude setting itself.
 
 **A. Local models as a tool inside your normal Claude.** Claude keeps its own model and login, and can hand chores to a local model. Run the printed command:
 
@@ -77,11 +79,13 @@ python .\client\llama_share_client.py claude --model heavy --fast small
 
 It has its own configuration folder (`~/.llama-share/claude-config`) and starts without your gateway address, tokens or login, so none of them reach the LAN server. Your plugins and personal CLAUDE.md are not loaded there. Give the model a context length of at least 32768. Small models handle Claude Code's tools poorly, and Anthropic does not support running Claude Code on other models.
 
-**Other programs:** OpenAI style `http://SERVER:8080/v1`, Anthropic style `http://SERVER:8080`, with the API key.
+**Other programs:** OpenAI style `http://SERVER:8080/v1`, Anthropic style `http://SERVER:8080`, with the API key (none is needed without security).
 
 ## Security
 
 - There are two secrets. The **API key** lets programs use the models. The **admin token** controls the GUI: downloads, folder browsing (folder names and `.gguf` files only), start and stop. Do not share the admin link.
+- **Without security** both secrets are off. Everyone who can reach the ports can use the models, change settings, download and delete models in the models folder, read the log and stop the server. A website open in a browser on your network may also be able to send requests to the model port. Only choose this on a network where you trust every device, and keep the firewall rule.
+- To change the choice, run the installer again and answer differently, or pass `-Security On` or `-Security Off`. The token and key are kept, so turning security on again brings back the same ones.
 - The firewall rule only admits the local subnet. Traffic is plain HTTP, so someone who can read your network traffic could read prompts and keys. Use it on a network you trust, never forward the ports to the internet, and use a VPN from outside.
 - The GUI refuses requests from other websites and unknown host names. If you reach the server under another DNS name, add it to `allowedHosts` in `data\config.json` and restart.
 

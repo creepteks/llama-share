@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const store = { get: () => localStorage.getItem('llamaShareToken') || '', set: v => localStorage.setItem('llamaShareToken', v), clear: () => localStorage.removeItem('llamaShareToken') };
-let token = '', schema = [], state = null, connect = null, editing = null, testing = null, hf = null, parentPath = null, timer = 0, cardSig = '', quitting = false;
+let token = '', schema = [], state = null, connect = null, editing = null, testing = null, hf = null, parentPath = null, timer = 0, cardSig = '', quitting = false, active = false;
 
 // Everything from the server is inserted as text, never as HTML.
 function el(tag, props, ...kids) {
@@ -22,7 +22,7 @@ async function api(path, body) {
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   const data = await r.json();
-  if (r.status === 401) { logout(data.error); throw new Error(data.error); }
+  if (r.status === 401) { logout(token ? data.error : ''); throw Object.assign(new Error(data.error), { signedOut: true }); }
   if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
   return data;
 }
@@ -35,7 +35,7 @@ async function run(button, work) {
 }
 
 function logout(message) {
-  clearTimeout(timer); token = ''; store.clear();
+  clearTimeout(timer); active = false; token = ''; store.clear();
   $('app').hidden = true; $('login').hidden = false; $('loginError').textContent = message || '';
   $('token').focus();
 }
@@ -43,8 +43,8 @@ async function open() {
   try {
     schema = (await api('schema')).settings;
     connect = await api('connect');
-  } catch (e) { if (token) logout('Could not reach the manager: ' + e.message); return; }
-  store.set(token);
+  } catch (e) { if (!e.signedOut) logout('Could not reach the manager: ' + e.message); return; }
+  active = true; store.set(token);
   $('login').hidden = true; $('app').hidden = false;
   tab('models'); browse(''); refresh();
 }
@@ -62,7 +62,7 @@ async function refresh() {
   clearTimeout(timer);
   if (quitting) return;
   try { state = await api('state'); if (quitting) return; draw(); if ($('banner').dataset.lost) { delete $('banner').dataset.lost; fail(''); } }
-  catch (e) { if (!token || quitting) return; $('banner').dataset.lost = '1'; fail('No connection to the manager. Retrying.'); }
+  catch (e) { if (!active || quitting) return; $('banner').dataset.lost = '1'; fail('No connection to the manager. Retrying.'); }
   timer = setTimeout(refresh, document.hidden ? 10000 : 2000);
 }
 
@@ -73,6 +73,7 @@ const modelText = { loaded: ['Loaded', 'good'], loading: ['Loading', 'busy'], un
 function draw() {
   const s = state.server, [text, cls] = stateText[s.state];
   $('serverState').textContent = text + ' on port ' + s.port; $('serverState').className = 'status ' + cls;
+  $('openAccess').hidden = s.secure;
   if (s.state === 'error' && s.error) { $('banner').dataset.srv = '1'; fail(s.error); }
   else if ($('banner').dataset.srv) { delete $('banner').dataset.srv; fail(''); }
   drawJobs();
@@ -223,12 +224,12 @@ function drawConnect() {
   $('tab-connect').replaceChildren(
     el('div', { className: 'panel' }, el('h2', {}, 'Any OpenAI or Anthropic compatible client'),
       el('dl', {}, el('dt', {}, 'OpenAI base URL'), el('dd', {}, el('code', {}, base + '/v1')), el('dt', {}, 'Anthropic base URL'), el('dd', {}, el('code', {}, base)), el('dt', {}, 'Models on this one port'), el('dd', {}, names)),
-      p('API key'), snippet(connect.apiKey),
-      p(el('a', { href: base + '/', target: '_blank', rel: 'noreferrer' }, 'Open the llama.cpp chat page'), ' (enter the API key in its settings).')),
+      ...(connect.apiKey ? [p('API key'), snippet(connect.apiKey)] : [p('No API key is needed. If a program insists on one, type anything.')]),
+      p(el('a', { href: base + '/', target: '_blank', rel: 'noreferrer' }, 'Open the llama.cpp chat page'), connect.apiKey ? ' (enter the API key in its settings).' : '')),
     el('div', { className: 'panel' }, el('h2', {}, 'Alongside Claude'),
       p('Needs Python 3.8 or newer on the device that runs Claude. Save ', el('a', { href: '/llama_share_client.py', download: 'llama_share_client.py' }, 'llama_share_client.py'), ' in a permanent folder, open a terminal there and run:'),
-      snippet('python llama_share_client.py setup ' + base),
-      p('It asks for the API key, then prints the commands to add the local models as a tool inside your normal Claude, or to open a separate Claude Code session that runs on a local model. On Mac and Linux, type python3 instead of python.')));
+      snippet('python llama_share_client.py setup ' + base + (connect.apiKey ? '' : ' --no-key')),
+      p((connect.apiKey ? 'It asks for the API key, then prints' : 'It prints') + ' the commands to add the local models as a tool inside your normal Claude, or to open a separate Claude Code session that runs on a local model. On Mac and Linux, type python3 instead of python.')));
 }
 
 // --- server
@@ -256,7 +257,7 @@ $('quit').onclick = async e => {
   if (!confirm('Quit llama-share on ' + state.server.host + '?\n\nModels stop for everyone on the network' + (busy ? ' and the current download is cancelled' : '') + '. You can only start it again on the server itself.')) return;
   e.target.disabled = true; quitting = true; clearTimeout(timer); fail('');
   try { await api('shutdown', {}); }
-  catch (err) { quitting = false; e.target.disabled = false; if (token) { fail(err.message); refresh(); } return; }
+  catch (err) { quitting = false; e.target.disabled = false; if (active) { fail(err.message); refresh(); } return; }
   $('startPath').textContent = state.server.installDir + '\\Start-LlamaShare.cmd';
   $('app').hidden = true; $('stopped').hidden = false;
 };
@@ -265,4 +266,5 @@ $('quit').onclick = async e => {
 const fromLink = /^#token=([A-Za-z0-9]+)$/.exec(location.hash);
 if (fromLink) history.replaceState(null, '', location.pathname);
 token = fromLink ? fromLink[1] : store.get();
-if (token) open(); else logout();
+// Also tried without a token: a server that runs without security needs none, others show the sign-in.
+open();

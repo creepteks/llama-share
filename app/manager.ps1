@@ -8,7 +8,8 @@
     - Keeps data\config.json (models + per-model settings) and generates data\presets.ini from it.
     - Runs ONE llama-server in router mode. It starts one child llama-server per model and
       advertises all of them on one port.
-    - Serves the GUI and its JSON API. Every /api call needs the admin token.
+    - Serves the GUI and its JSON API. Every /api call needs the admin token,
+      unless the installer was told to run without security (secure = false in config.json).
 
     The network loop is single threaded and never blocks on a client. Long work (downloads,
     test prompts) runs in background runspaces; only this loop changes the configuration.
@@ -158,6 +159,7 @@ function Read-Config {
         build = [string](Get-Prop $raw 'build' ''); backend = [string](Get-Prop $raw 'backend' '')
         llamaDir = [string](Get-Prop $raw 'llamaDir' '')
         modelsMax = [int](Get-Prop $raw 'modelsMax' 4); memoryMargin = [int](Get-Prop $raw 'memoryMargin' 0)
+        secure = [bool](Get-Prop $raw 'secure' $true)   # anything but a plain false keeps the token and key required
         hfToken = [string](Get-Prop $raw 'hfToken' ''); allowedHosts = @(Get-Prop $raw 'allowedHosts' @())
         models = $models
     }
@@ -729,7 +731,7 @@ function Get-State {
     $state = 'stopped'
     if ($Srv.proc -and -not $Srv.proc.HasExited) { $state = 'starting'; if ($Srv.ready) { $state = 'running' } } elseif ($Srv.wanted) { $state = 'error' }
     return @{
-        server = @{ state = $state; error = $Srv.error; port = $Config.port; bindAddress = $Config.bindAddress; build = $Config.build; backend = $Config.backend
+        server = @{ secure = $Config.secure; state = $state; error = $Srv.error; port = $Config.port; bindAddress = $Config.bindAddress; build = $Config.build; backend = $Config.backend
                     modelsMax = $Config.modelsMax; memoryMargin = $Config.memoryMargin; hasHfToken = [bool]$Config.hfToken; modelsDir = $Config.modelsDir
                     host = $env:COMPUTERNAME.ToLowerInvariant(); addresses = @(Get-LanAddresses); installDir = $InstallDir }
         models = $models; jobs = $jobView
@@ -740,7 +742,7 @@ function Invoke-Api([string]$Route, $Query, $Body) {
     switch -CaseSensitive ($Route) {
         'GET /api/state'   { return (Get-State) }
         'GET /api/schema'  { return @{ settings = $Schema } }
-        'GET /api/connect' { return @{ apiKey = $Config.apiKey } }
+        'GET /api/connect' { return @{ apiKey = $(if ($Config.secure) { $Config.apiKey } else { '' }) } }
         'GET /api/browse'  { return (Get-Listing ([string]$Query['path'])) }
         'GET /api/log'     { return @{ text = ((Get-LogTail $ServerOut 200) + "`n" + (Get-LogTail $ServerErr 200)).Trim() } }
         'POST /api/models/add' {
@@ -866,7 +868,7 @@ function Invoke-Request($Client, [string]$Method, [string]$Target, $Headers, [st
         Send-Response $Client 200 $f[1] ([IO.File]::ReadAllBytes($f[0])); return
     }
     if (-not $path.StartsWith('/api/')) { Send-Json $Client 404 @{ error = 'Not found' }; return }
-    if (-not (Test-Token ([string]$Headers['authorization'] -replace '^Bearer ', ''))) { Send-Json $Client 401 @{ error = 'Wrong or missing admin token.' }; return }
+    if ($Config.secure -and -not (Test-Token ([string]$Headers['authorization'] -replace '^Bearer ', ''))) { Send-Json $Client 401 @{ error = 'Wrong or missing admin token.' }; return }
 
     try {
         $query = @{}
@@ -916,7 +918,8 @@ function Read-Connection($c) {
 # The API key goes to llama-server through the environment, so it is not in the process list.
 $env:LLAMA_CACHE_USER = $env:LLAMA_CACHE
 foreach ($v in @(Get-ChildItem env: | Where-Object { $_.Name -like 'LLAMA_ARG_*' })) { Remove-Item "env:$($v.Name)" }
-$env:LLAMA_API_KEY = $Config.apiKey
+# Without security it is removed, also when Windows has one set: llama-server then asks for no key.
+$env:LLAMA_API_KEY = $(if ($Config.secure) { $Config.apiKey } else { $null })
 # An empty private cache keeps unrelated cached models out of the list, and the dead endpoint
 # stops API-key holders from making this machine download models through POST /models.
 $env:LLAMA_CACHE = Join-Path $DataDir 'empty-cache'

@@ -65,7 +65,8 @@ def load_config():
 def call(cfg, path, body=None, timeout=1800):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(cfg["url"] + path, data=data)
-    req.add_header("Authorization", "Bearer " + cfg["key"])
+    if cfg["key"]:
+        req.add_header("Authorization", "Bearer " + cfg["key"])
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
@@ -200,7 +201,8 @@ def cmd_setup(args):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ClientError("Give the server address, for example http://192.168.1.50:8080")
-    key = args.key or os.environ.get("LLAMA_SHARE_KEY") or getpass.getpass("API key (shown in the GUI under Connect): ")
+    key = "" if args.no_key else (args.key or os.environ.get("LLAMA_SHARE_KEY") or getpass.getpass(
+        "API key (shown in the GUI under Connect; press Enter if the server needs none): "))
     cfg = {"url": url, "key": key.strip()}
     models = list_models(cfg)
     write_private(CONFIG, json.dumps(cfg, indent=2))
@@ -234,7 +236,8 @@ def claude_environment(cfg, model, fast, context, base_env):
     env = {k: v for k, v in base_env.items() if not k.upper().startswith(("ANTHROPIC_", "CLAUDE"))}
     ours = {
         "ANTHROPIC_BASE_URL": cfg["url"],
-        "ANTHROPIC_AUTH_TOKEN": cfg["key"],
+        # Claude Code asks for a login when this is empty; a server without a key ignores it.
+        "ANTHROPIC_AUTH_TOKEN": cfg["key"] or "no-key",
         "ANTHROPIC_API_KEY": "",
         "ANTHROPIC_CUSTOM_HEADERS": "",
         "ANTHROPIC_MODEL": model,
@@ -291,7 +294,9 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("setup", help="save server address and API key")
     s.add_argument("url")
-    s.add_argument("--key", help="API key; asked for when left out")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--key", help="API key; asked for when left out")
+    g.add_argument("--no-key", action="store_true", help="the server runs without security and needs no key")
     s.set_defaults(run=cmd_setup)
     sub.add_parser("models", help="list models").set_defaults(run=cmd_models)
     s = sub.add_parser("chat", help="send one prompt")
