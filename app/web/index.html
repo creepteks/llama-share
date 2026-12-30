@@ -19,6 +19,16 @@
   </form>
 </section>
 
+<section id="stopped" hidden>
+  <div class="panel">
+    <h1>llama-share is not running</h1>
+    <p>The manager and llama-server were stopped. Models are not available on the network.</p>
+    <p>To start it again, run this on the server, then reload this page:</p>
+    <pre id="startPath"></pre>
+    <p class="hint">If it is set to start by itself, it also comes back at the next sign-in or Windows start.</p>
+  </div>
+</section>
+
 <div id="app" hidden>
   <header>
     <strong>llama-share</strong>
@@ -80,6 +90,7 @@
           <button data-server="restart">Restart</button>
           <button data-server="stop">Stop</button>
         </div>
+        <p class="hint">These act on the model server only. The manager and this page keep running.</p>
       </div>
       <form id="serverForm" class="panel">
         <h2>Settings</h2>
@@ -95,6 +106,12 @@
         <h2>Log</h2>
         <button id="logRefresh">Refresh</button>
         <pre id="log"></pre>
+      </div>
+      <div class="panel">
+        <h2>Manager</h2>
+        <p>The manager runs in the background on the server, without a window. Closing this page does not stop it.</p>
+        <button id="quit">Quit manager</button>
+        <p class="hint">Stops the manager, llama-server and this page. It can only be started again on the server itself.</p>
       </div>
     </section>
   </main>

@@ -24,8 +24,9 @@ nav button[aria-current] { color: var(--accent); border-bottom: 2px solid var(--
 main, #jobs, #banner { max-width: 960px; margin: 0 auto; padding: 0 20px; }
 main { padding: 20px; }
 #banner { margin-top: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
-#login { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+#login, #stopped { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
 #login .panel { width: min(400px, 100%); }
+#stopped .panel { width: min(560px, 100%); }
 .panel, .model { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 14px; }
 .model-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .model-head h2 { margin: 0; overflow-wrap: anywhere; }

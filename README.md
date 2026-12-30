@@ -17,7 +17,7 @@ It asks two things:
 1. **Which llama.cpp to use.** It looks on `PATH`, in `C:\llama.cpp`, and in winget and scoop folders. You can use one it finds (its programs are copied, the original is not touched) or download the latest official build, chosen for your GPU.
 2. **Where your models are, or should be downloaded to.** The folder is saved system-wide in the `LLAMA_CACHE` environment variable, so other llama.cpp tools use it too. It offers to add the `.gguf` files already there.
 
-It then starts the server and prints a GUI link and an API key. Windows asks for administrator rights to set the variable for all users and to open the firewall.
+It then starts the server and prints a GUI link and an API key. The manager keeps running in the background without a window, so you can close the installer's window and there is nothing else to start. Windows asks for administrator rights to set the variable for all users and to open the firewall.
 
 | Option | Meaning |
 |---|---|
@@ -47,7 +47,7 @@ Open the printed link, `http://SERVER:8081/#token=...`, on any computer on the n
 - **Add a model:** paste a Hugging Face address, or browse to a `.gguf` file already on the server.
 - **Settings:** context length, temperature and about 30 other values for each model. Saving applies them at once and leaves other models running. While a model is loaded, its card shows the values llama-server reports back.
 - **Other names:** give the small model the name `chores`, for example, and use that name in clients.
-- **Server:** how many models may be loaded together, a Hugging Face token, the log, and restart.
+- **Server:** how many models may be loaded together, a Hugging Face token, the log, and restart. **Stop** only stops the model server. **Quit manager** stops everything, including the GUI; start it again on the server with `Start-LlamaShare.cmd` in the install folder.
 
 A client can send its own temperature with a request, and that wins over the saved one.
 

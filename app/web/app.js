@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const store = { get: () => localStorage.getItem('llamaShareToken') || '', set: v => localStorage.setItem('llamaShareToken', v), clear: () => localStorage.removeItem('llamaShareToken') };
-let token = '', schema = [], state = null, connect = null, editing = null, testing = null, hf = null, parentPath = null, timer = 0, cardSig = '';
+let token = '', schema = [], state = null, connect = null, editing = null, testing = null, hf = null, parentPath = null, timer = 0, cardSig = '', quitting = false;
 
 // Everything from the server is inserted as text, never as HTML.
 function el(tag, props, ...kids) {
@@ -60,8 +60,9 @@ $('tabs').addEventListener('click', e => { if (e.target.dataset.tab) tab(e.targe
 
 async function refresh() {
   clearTimeout(timer);
-  try { state = await api('state'); draw(); if ($('banner').dataset.lost) { delete $('banner').dataset.lost; fail(''); } }
-  catch (e) { if (!token) return; $('banner').dataset.lost = '1'; fail('No connection to the manager. Retrying.'); }
+  if (quitting) return;
+  try { state = await api('state'); if (quitting) return; draw(); if ($('banner').dataset.lost) { delete $('banner').dataset.lost; fail(''); } }
+  catch (e) { if (!token || quitting) return; $('banner').dataset.lost = '1'; fail('No connection to the manager. Retrying.'); }
   timer = setTimeout(refresh, document.hidden ? 10000 : 2000);
 }
 
@@ -249,6 +250,16 @@ $('serverForm').addEventListener('submit', e => {
   });
 });
 $('hfTokenClear').onclick = e => run(e.target, async () => { await api('settings', { hfToken: '' }); state = await api('state'); fillServer(); });
+
+$('quit').onclick = async e => {
+  const busy = state.jobs.some(j => j.kind === 'download' && (j.state === 'running' || j.state === 'verifying'));
+  if (!confirm('Quit llama-share on ' + state.server.host + '?\n\nModels stop for everyone on the network' + (busy ? ' and the current download is cancelled' : '') + '. You can only start it again on the server itself.')) return;
+  e.target.disabled = true; quitting = true; clearTimeout(timer); fail('');
+  try { await api('shutdown', {}); }
+  catch (err) { quitting = false; e.target.disabled = false; if (token) { fail(err.message); refresh(); } return; }
+  $('startPath').textContent = state.server.installDir + '\\Start-LlamaShare.cmd';
+  $('app').hidden = true; $('stopped').hidden = false;
+};
 
 // The installer prints a link that carries the token after '#'. Browsers never send that part.
 const fromLink = /^#token=([A-Za-z0-9]+)$/.exec(location.hash);

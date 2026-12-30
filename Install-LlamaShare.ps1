@@ -66,6 +66,25 @@ $ProgressPreference = 'SilentlyContinue'
 $RuleName = 'LlamaShare'
 $TaskName = 'LlamaShare'
 
+function Test-ClosingWindow {
+    # True when the window belongs to this script alone ("Run with PowerShell"), so it closes at the end.
+    try {
+        $line = [Environment]::CommandLine
+        if ([Console]::IsInputRedirected -or $line -match '-NoExit|-NonInteractive' -or $line -notlike "*$(Split-Path -Leaf $PSCommandPath)*") { return $false }
+        Add-Type -Namespace LlamaShare -Name Window -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint GetConsoleProcessList(uint[] ids, uint count);'
+        return ([LlamaShare.Window]::GetConsoleProcessList((New-Object 'uint32[]' 4), 4) -eq 1)
+    } catch { return $false }
+}
+
+# Keep an error readable when the window would close with it.
+trap {
+    if (Test-ClosingWindow) {
+        Write-Host "`n$($_.Exception.Message)" -ForegroundColor Red
+        [void](Read-Host 'llama-share setup stopped. Press Enter to close this window')
+    }
+    break
+}
+
 if ($env:OS -ne 'Windows_NT') { throw 'This installer is for a Windows server. Mac and Linux computers use the GUI in a browser; see README.md.' }
 if ($PSVersionTable.PSVersion.Major -lt 5) { throw 'Windows PowerShell 5.1 or newer is needed.' }
 if (-not [Environment]::Is64BitOperatingSystem) { throw '64-bit Windows is needed.' }
@@ -322,6 +341,7 @@ if ($Uninstall) {
     }
     if ([Environment]::GetEnvironmentVariable('LLAMA_CACHE', 'Machine')) { $note += ' The LLAMA_CACHE environment variable was left in place.' }
     Write-Host "llama-share was removed.$note" -ForegroundColor Green
+    if (Test-ClosingWindow) { [void](Read-Host 'Press Enter to close this window') }
     return
 }
 
@@ -552,14 +572,20 @@ if (-not $NoFirewall -and $BindAddress -ne '127.0.0.1') {
     Write-Step 'Opening the firewall for the local subnet'
     if (Invoke-Elevated (Get-FirewallScript @($Port, $GuiPort)) 'Opening the firewall') { Write-Host "  Ports $Port and $GuiPort are open to the local subnet." }
 }
+$later = 'It does not start by itself after a restart.'
 if (-not $PSBoundParameters.ContainsKey('AutoStart') -and (Test-Registered 'task')) {
+    $later = 'It also starts with Windows.'
     Write-Host '  Keeping the startup task from before.'
 } elseif ($AutoStart -eq 'Logon') {
     New-StartupShortcut $Shortcut
+    $later = 'It stops when you sign out and starts again when you sign in.'
     Write-Host '  Starts when you sign in.'
 } else {
     Remove-StartupShortcut
-    if ($AutoStart -eq 'Boot' -and (Invoke-Elevated (Get-TaskScript) 'Creating the startup task')) { Write-Host '  Starts with Windows.' }
+    if ($AutoStart -eq 'Boot' -and (Invoke-Elevated (Get-TaskScript) 'Creating the startup task')) {
+        $later = 'It also starts with Windows.'
+        Write-Host '  Starts with Windows.'
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -586,12 +612,30 @@ if ($BindAddress -eq '0.0.0.0') {
     $address = $env:COMPUTERNAME
     if ($state -and @($state.server.addresses)) { $address = @($state.server.addresses)[0] }
 }
+$link = "http://${address}:$GuiPort/#token=$($config.adminToken)"
+if ($state) {
+    $now = @"
+=== llama-share is installed and running ===
+
+It runs in the background without a window. There is nothing else to start, and you can close
+this window. $later
+  To stop it completely:  "Quit manager" under Server in the GUI
+  To start it again:      $StartCmd
+"@
+} else {
+    $now = @"
+=== llama-share is installed but not running ===
+
+  To start it:  $StartCmd
+$later
+"@
+}
 Write-Host @"
 
-=== llama-share is installed ===
+$now
 
 Open the GUI from any computer on your network (Windows, Mac or Linux):
-  http://${address}:$GuiPort/#token=$($config.adminToken)
+  $link
 
   Anyone with that link controls the server, so keep it private.
 
@@ -602,3 +646,9 @@ For other programs:
 
 Next: add a model in the GUI, then open "Connect" there to use it next to Claude.
 "@
+if (Test-ClosingWindow) {
+    if ($state) {
+        [void](Read-Host "`nPress Enter to open the GUI. This window closes, llama-share keeps running")
+        Start-Process $link
+    } else { [void](Read-Host "`nPress Enter to close this window") }
+}

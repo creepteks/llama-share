@@ -731,7 +731,7 @@ function Get-State {
     return @{
         server = @{ state = $state; error = $Srv.error; port = $Config.port; bindAddress = $Config.bindAddress; build = $Config.build; backend = $Config.backend
                     modelsMax = $Config.modelsMax; memoryMargin = $Config.memoryMargin; hasHfToken = [bool]$Config.hfToken; modelsDir = $Config.modelsDir
-                    host = $env:COMPUTERNAME.ToLowerInvariant(); addresses = @(Get-LanAddresses) }
+                    host = $env:COMPUTERNAME.ToLowerInvariant(); addresses = @(Get-LanAddresses); installDir = $InstallDir }
         models = $models; jobs = $jobView
     }
 }
