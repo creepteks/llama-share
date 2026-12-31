@@ -13,16 +13,21 @@
        Also asks for the folder where your models are, or should be downloaded to, and saves it
        for the whole machine in the LLAMA_CACHE environment variable. And it asks whether to run
        securely, or without an admin token and API key.
-    3. Installs the manager (web GUI) and creates an API key and an admin token.
+    3. Installs the manager (web GUI). The first time it creates an API key and an admin token and
+       writes them to .env in the install folder. After that it asks whether to reuse them.
     4. Opens the two ports in Windows Firewall for the local subnet only. This asks for
        administrator rights in a separate window. Skip it with -NoFirewall.
-    5. Adds an autostart entry, starts everything and prints the addresses.
+    5. Adds an autostart entry, or installs a Windows service if you choose that, starts
+       everything and prints the addresses.
 
     What it changes on this machine: the install folder, the models folder, the LLAMA_CACHE
-    environment variable, one Startup shortcut (or one scheduled task with -AutoStart Boot) and
-    one firewall rule. It does not change PATH or any Claude setting. Running it again updates
+    environment variable, one Startup shortcut (or one scheduled task with -AutoStart Boot, or one
+    service with -AutoStart Service) and one firewall rule. It does not change PATH or any Claude setting. Running it again updates
     llama.cpp and keeps your models and settings. -Uninstall removes it.
 
+.PARAMETER InstallDir
+    Install folder; it also holds the .env file. Default: LlamaShare in your local app data folder.
+    Skips the question that a service installation asks.
 .PARAMETER ModelsDir
     Folder with your models, and where downloads go. Skips the question.
 .PARAMETER LlamaDir
@@ -32,6 +37,8 @@
 .PARAMETER Security
     On: the GUI needs the admin token and the API needs the API key. Off: neither needs anything,
     so everyone who can reach the ports has full control. Skips the question.
+.PARAMETER Keys
+    Reuse or Regenerate the admin token and API key from an earlier run. Skips the question.
 .PARAMETER NoEnvironment
     Do not set LLAMA_CACHE.
 .PARAMETER Backend
@@ -40,7 +47,9 @@
     A llama.cpp build such as b13368. Default: the build behind the latest stable release.
 .PARAMETER AutoStart
     Logon (default): starts when you sign in. Boot: starts without anyone signed in, needs
-    administrator rights once. None: start it yourself with Start-LlamaShare.cmd.
+    administrator rights once. Service: installs the Windows service LlamaShare, which starts with
+    Windows and runs under its own account; needs administrator rights. None: start it yourself
+    with Start-LlamaShare.cmd. Skips the question about the service.
 .PARAMETER BindAddress
     0.0.0.0 (default) serves the LAN. 127.0.0.1 keeps it on this machine.
 .PARAMETER RemoveData
@@ -53,13 +62,14 @@ param(
     [string]$LlamaDir,
     [switch]$Download,
     [ValidateSet('On', 'Off')][string]$Security,
+    [ValidateSet('Reuse', 'Regenerate')][string]$Keys,
     [switch]$NoEnvironment,
     [ValidateSet('auto', 'cuda13', 'cuda12', 'vulkan', 'rocm', 'sycl', 'cpu')][string]$Backend = 'auto',
     [ValidatePattern('^(b\d+)?$')][string]$Tag = '',
     [ValidateRange(1, 65535)][int]$Port = 8080,
     [ValidateRange(1, 65535)][int]$GuiPort = 8081,
     [ValidatePattern('^\d{1,3}(\.\d{1,3}){3}$')][string]$BindAddress = '0.0.0.0',
-    [ValidateSet('Logon', 'Boot', 'None')][string]$AutoStart = 'Logon',
+    [ValidateSet('Logon', 'Boot', 'Service', 'None')][string]$AutoStart = 'Logon',
     [switch]$NoFirewall,
     [switch]$NoStart,
     [switch]$Uninstall,
@@ -70,6 +80,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $RuleName = 'LlamaShare'
 $TaskName = 'LlamaShare'
+$ServiceName = 'LlamaShare'
 
 function Test-ClosingWindow {
     # True when the window belongs to this script alone ("Run with PowerShell"), so it closes at the end.
@@ -96,31 +107,131 @@ if (-not [Environment]::Is64BitOperatingSystem) { throw '64-bit Windows is neede
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 function Get-FullPath([string]$Path) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path).TrimEnd('\') }
+function Read-Answer([string]$Question, [string]$Default) {
+    # Without a person to ask (-NonInteractive) the default is taken.
+    try { $a = "$(Read-Host "$Question [$Default]")".Trim().Trim('"') } catch { return $Default }
+    if ($a) { return $a }
+    return $Default
+}
+
+function Get-ServiceDir {
+    # The install folder of the service, or $null when it is not installed.
+    $s = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    if ($s -and $s.PathName -match '^"(.+)\\app\\LlamaShareService\.exe"') { return $Matches[1] }
+    return $null
+}
+
+# ---------------------------------------------------------------------------
+# Windows service or not, and the install folder
+# ---------------------------------------------------------------------------
+$dirGiven = $PSBoundParameters.ContainsKey('InstallDir')
+$serviceDir = Get-ServiceDir
+# An update or uninstall finds the folder of the service by itself.
+if ($serviceDir -and -not $dirGiven -and -not (Test-Path -LiteralPath (Join-Path $InstallDir 'data\config.json'))) { $InstallDir = $serviceDir }
+if (-not $Uninstall) {
+    if (-not $PSBoundParameters.ContainsKey('AutoStart')) {
+        Write-Host "`nWindows service" -ForegroundColor Cyan
+        Write-Host '  As a service, llama-share starts with Windows and runs without anyone signed in. This needs'
+        Write-Host '  administrator rights. Otherwise it starts when you sign in.'
+        $default = 'N'; if ($serviceDir -and (-not $dirGiven -or $serviceDir -eq (Get-FullPath $InstallDir))) { $default = 'Y' }
+        do { $pick = Read-Answer '  Install as a Windows service? (Y/N)' $default } until ($pick -match '^(y|yes|n|no)$')
+        if ($pick -match '^y') { $AutoStart = 'Service' }
+    }
+    if ($AutoStart -eq 'Service' -and -not $dirGiven) {
+        if ($serviceDir) { $InstallDir = $serviceDir }
+        Write-Host '  The install folder holds the programs, the settings and the .env file with the keys.'
+        $pick = [Environment]::ExpandEnvironmentVariables((Read-Answer '  Install folder' $InstallDir))
+        if ($pick -ne $InstallDir) { $InstallDir = $pick; $dirGiven = $true }
+    }
+}
 $InstallDir = Get-FullPath $InstallDir
 if ($InstallDir -notmatch '^[A-Za-z]:\\.') { throw 'Choose a folder on a local drive, not a whole drive or a network path.' }
 $DataDir     = Join-Path $InstallDir 'data'
 $ConfigPath  = Join-Path $DataDir 'config.json'
+$EnvPath     = Join-Path $InstallDir '.env'
 $BinDir      = Join-Path $InstallDir 'bin'
 $AppDir      = Join-Path $InstallDir 'app'
 $ManagerPath = Join-Path $AppDir 'manager.ps1'
+$ServiceExe  = Join-Path $AppDir 'LlamaShareService.exe'
+$Icacls      = Join-Path $env:SystemRoot 'System32\icacls.exe'
 $StartCmd    = Join-Path $InstallDir 'Start-LlamaShare.cmd'
 $Shortcut    = Join-Path ([Environment]::GetFolderPath('Startup')) 'LlamaShare.lnk'
 $PowerShell  = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $ManagerArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -InstallDir "{1}"' -f $ManagerPath, $InstallDir
 $Utf8        = New-Object Text.UTF8Encoding($false)
+if (-not $Uninstall -and $AutoStart -eq 'Service') {
+    if ($serviceDir -and $serviceDir -ne $InstallDir) { throw "The service already runs from $serviceDir. Use that folder, or uninstall that copy first." }
+    if (-not $serviceDir -and (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { throw "Another program already has a service named $ServiceName." }
+    if ((New-Object IO.DriveInfo($InstallDir.Substring(0, 3))).DriveType -eq 'Network') { throw 'A service cannot use a mapped network drive. Choose an install folder on a local drive.' }
+}
 
 function Write-Step([string]$Text) { Write-Host "`n$Text" -ForegroundColor Cyan }
+
+function Read-EnvFile([string]$Path) {
+    # NAME=value lines. The same function is in app\manager.ps1.
+    $values = @{}
+    if (-not [IO.File]::Exists($Path)) { return $values }
+    foreach ($line in [IO.File]::ReadAllLines($Path, $Utf8)) {
+        if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') { $values[$Matches[1]] = $Matches[2].Trim('"', "'") }
+    }
+    return $values
+}
+
+function Read-Keys([string]$Dir) {
+    # The keys of an install: from .env, or from config.json, where versions before .env kept them.
+    $found = @{ adminToken = ''; apiKey = '' }
+    $file = Join-Path $Dir 'data\config.json'
+    if (Test-Path -LiteralPath $file) {
+        $c = ConvertFrom-Json ([IO.File]::ReadAllText($file, $Utf8))
+        $found.adminToken = "$($c.adminToken)"; $found.apiKey = "$($c.apiKey)"
+    }
+    $e = Read-EnvFile (Join-Path $Dir '.env')
+    if ($e['LLAMA_SHARE_ADMIN_TOKEN']) { $found.adminToken = $e['LLAMA_SHARE_ADMIN_TOKEN'] }
+    if ($e['LLAMA_SHARE_API_KEY']) { $found.apiKey = $e['LLAMA_SHARE_API_KEY'] }
+    return $found
+}
 
 function Get-LocalConfig {
     if (Test-Path -LiteralPath $ConfigPath) { return (ConvertFrom-Json ([IO.File]::ReadAllText($ConfigPath, $Utf8))) }
     return $null
 }
 
-function Invoke-Manager($Config, [string]$Method, [string]$Path) {
+function Save-LocalConfig($Config) {
+    # The keys belong in .env only.
+    foreach ($k in 'apiKey', 'adminToken') { $Config.PSObject.Properties.Remove($k) }
+    [IO.File]::WriteAllText($ConfigPath, (ConvertTo-Json -InputObject $Config -Depth 8), $Utf8)
+}
+
+function New-Secret {
+    $b = New-Object byte[] 24
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+    return ([BitConverter]::ToString($b) -replace '-').ToLowerInvariant()
+}
+
+function Protect-Path([string]$Path, [string]$Inherit) {
+    # Only this account, SYSTEM and administrators (and the service, see Set-ServiceAccess) may read it.
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & $Icacls $Path /inheritance:r /grant:r "*${sid}:${Inherit}F" "*S-1-5-18:${Inherit}F" "*S-1-5-32-544:${Inherit}F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not protect $Path." }
+}
+
+function Save-Keys($New) {
+    # Protected while still empty, and written only when something changes. Other lines stay.
+    if (-not (Test-Path -LiteralPath $EnvPath)) { [IO.File]::WriteAllText($EnvPath, '') }
+    Protect-Path $EnvPath ''
+    $e = Read-EnvFile $EnvPath
+    if ($e['LLAMA_SHARE_ADMIN_TOKEN'] -ceq $New.adminToken -and $e['LLAMA_SHARE_API_KEY'] -ceq $New.apiKey) { return }
+    $lines = @([IO.File]::ReadAllLines($EnvPath, $Utf8) | Where-Object { $_ -notmatch '^\s*LLAMA_SHARE_(ADMIN_TOKEN|API_KEY)\s*=' })
+    if (-not $lines) { $lines = @('# llama-share secrets. Keep this file private. Restart llama-share after a change.') }
+    $lines += "LLAMA_SHARE_ADMIN_TOKEN=$($New.adminToken)", "LLAMA_SHARE_API_KEY=$($New.apiKey)"
+    [IO.File]::WriteAllText($EnvPath, (($lines -join "`r`n") + "`r`n"), $Utf8)
+}
+
+function Invoke-Manager($Config, [string]$AdminToken, [string]$Method, [string]$Path) {
     $h = $Config.bindAddress; if ($h -eq '0.0.0.0') { $h = '127.0.0.1' }
     $r = [Net.HttpWebRequest]::Create("http://${h}:$($Config.guiPort)$Path")
     $r.Method = $Method; $r.Proxy = $null; $r.Timeout = 5000
-    $r.Headers['Authorization'] = "Bearer $($Config.adminToken)"
+    $r.Headers['Authorization'] = "Bearer $AdminToken"
     if ($Method -eq 'POST') { $r.ContentLength = 0 }
     $sr = New-Object IO.StreamReader($r.GetResponse().GetResponseStream(), $Utf8)
     try { return (ConvertFrom-Json $sr.ReadToEnd()) } finally { $sr.Close() }
@@ -155,7 +266,7 @@ function Test-ManagerMutex([string]$Dir) {
 
 function Test-BinInUse([string]$Dir) {
     # Windows refuses to open a program or DLL for writing while a process has it loaded.
-    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $Dir 'bin') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { '.exe', '.dll' -contains $_.Extension })) {
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $Dir 'bin'), (Join-Path $Dir 'app') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { '.exe', '.dll' -contains $_.Extension })) {
         try { [IO.File]::Open($f.FullName, 'Open', 'ReadWrite', 'ReadWrite, Delete').Dispose() }
         catch [IO.IOException] { return $true }
         catch { }
@@ -163,27 +274,35 @@ function Test-BinInUse([string]$Dir) {
     return $false
 }
 
+function Test-ServiceActive([string]$Dir) {
+    if ((Get-ServiceDir) -ne $Dir) { return $false }
+    return ((Get-Service -Name $ServiceName).Status -ne 'Stopped')
+}
+
 function Test-Running([string]$Dir) {
     # Get-OwnProcess alone is not enough: without administrator rights Windows hides the path and
     # command line of processes that run as administrator.
-    return ((Test-ManagerMutex $Dir) -or (Test-BinInUse $Dir) -or [bool]@(Get-OwnProcess $Dir))
+    return ((Test-ServiceActive $Dir) -or (Test-ManagerMutex $Dir) -or (Test-BinInUse $Dir) -or [bool]@(Get-OwnProcess $Dir))
 }
 
 function Get-StopScript([string]$Dir) {
     # The same choice of processes as Get-OwnProcess, for an elevated window. The manager goes first.
     $manager = '-File "{0}"' -f (Join-Path $Dir 'app\manager.ps1').Replace("'", "''")
     $server = (Join-Path $Dir 'bin\llama-server.exe').Replace("'", "''")
-    return "Get-CimInstance Win32_Process | Where-Object { (`$_.Name -eq 'powershell.exe' -and ([string]`$_.CommandLine).IndexOf('$manager', [StringComparison]::OrdinalIgnoreCase) -ge 0) -or `$_.ExecutablePath -eq '$server' } | " +
+    # A service must be stopped as one, or Windows starts it again.
+    $service = ''; if (Test-ServiceActive $Dir) { $service = "Stop-Service -Name '$ServiceName' -Force -ErrorAction SilentlyContinue; " }
+    return "${service}Get-CimInstance Win32_Process | Where-Object { (`$_.Name -eq 'powershell.exe' -and ([string]`$_.CommandLine).IndexOf('$manager', [StringComparison]::OrdinalIgnoreCase) -ge 0) -or `$_.ExecutablePath -eq '$server' } | " +
            "Sort-Object Name -Descending | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue }"
 }
 
 function Stop-Existing([string]$Dir = $InstallDir) {
     if (-not (Test-Running $Dir)) { return }
     Write-Host '  Stopping the running copy...'
+    if (Test-ServiceActive $Dir) { try { Stop-Service -Name $ServiceName -Force -WarningAction SilentlyContinue } catch { } }
     # Asking the manager itself needs no administrator rights, even when it runs as administrator.
     $file = Join-Path $Dir 'data\config.json'
     if (Test-Path -LiteralPath $file) {
-        try { [void](Invoke-Manager (ConvertFrom-Json ([IO.File]::ReadAllText($file, $Utf8))) 'POST' '/api/shutdown') } catch { }
+        try { [void](Invoke-Manager (ConvertFrom-Json ([IO.File]::ReadAllText($file, $Utf8))) (Read-Keys $Dir).adminToken 'POST' '/api/shutdown') } catch { }
     }
     for ($i = 0; $i -lt 30 -and (Test-Running $Dir); $i++) { Start-Sleep -Milliseconds 500 }
     foreach ($p in @(Get-OwnProcess $Dir)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -225,6 +344,55 @@ function Get-TaskScript {
            "Register-ScheduledTask -TaskName '$TaskName' -Action `$a -Trigger `$t -Principal `$p -Settings `$s -Force | Out-Null"
 }
 
+function Get-ServiceSid {
+    # Windows derives the SID of NT SERVICE\<name> from the name.
+    $hash = [Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::Unicode.GetBytes($ServiceName.ToUpperInvariant()))
+    return 'S-1-5-80-' + (@(0..4 | ForEach-Object { [BitConverter]::ToUInt32($hash, 4 * $_) }) -join '-')
+}
+
+function Set-ServiceAccess($Config, [switch]$Remove) {
+    # The service runs as NT SERVICE\LlamaShare, which has no access to your folders by itself.
+    $sid = Get-ServiceSid
+    $access = @(@($InstallDir, '(OI)(CI)RX'), @($DataDir, '(OI)(CI)F'), @($EnvPath, 'R'), @($Config.modelsDir, '(OI)(CI)M'))
+    foreach ($m in @($Config.models)) {
+        foreach ($f in $m.path, $m.mmproj) {
+            if ($f -and -not $f.StartsWith($Config.modelsDir + '\', [StringComparison]::OrdinalIgnoreCase)) { $access += , @(($f -replace '-00001-of-(\d{5}\.gguf)$', '-*-of-$1'), 'R') }
+        }
+    }
+    $failed = @()
+    foreach ($a in $access) {
+        if (-not (Test-Path -Path ($a[0] -replace '([\[\]`])', '`$1'))) { continue }
+        if ($Remove) { & $Icacls $a[0] /remove "*$sid" | Out-Null; continue }
+        & $Icacls $a[0] /grant:r "*${sid}:$($a[1])" | Out-Null
+        if ($LASTEXITCODE -ne 0) { $failed += "& '$Icacls' '$($a[0].Replace("'", "''"))' /grant:r '*${sid}:$($a[1])'; if (`$LASTEXITCODE) { throw 'icacls failed' }" }
+    }
+    if ($failed) { [void](Invoke-Elevated ($failed -join '; ') 'Giving the service access to the models') }
+}
+
+function Build-Service {
+    $csc = @('Framework64', 'FrameworkArm64', 'Framework' | ForEach-Object { Join-Path $env:SystemRoot "Microsoft.NET\$_\v4.0.30319\csc.exe" } | Where-Object { Test-Path -LiteralPath $_ })
+    if (-not $csc) { throw 'The .NET Framework 4 compiler (csc.exe) was not found; it is needed to install the service.' }
+    $out = @(& $csc[0] /nologo /target:exe "/out:$ServiceExe" '/reference:System.ServiceProcess.dll' (Join-Path $AppDir 'service.cs'))
+    if ($LASTEXITCODE -ne 0) { throw "Could not build the service program: $($out -join ' ')" }
+}
+
+function Get-ServiceScript {
+    # New-Service would run it as LocalSystem. Your account can change these programs, so the service
+    # gets its own account without special privileges, and is removed again if that fails.
+    # The last entry of the access list lets your account start and stop the service.
+    $path = ('"{0}" "{1}"' -f $ServiceExe, $InstallDir).Replace("'", "''")
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $sddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;CCLCSWRPWPLOCRRC;;;$me)"
+    $a = $ManagerArgs.Replace("'", "''")
+    return "`$n = '$ServiceName'; `$new = -not (Get-Service `$n -ErrorAction SilentlyContinue); " +
+           "if (`$new) { New-Service `$n -BinaryPathName '$path' -DisplayName 'llama-share' -StartupType Manual | Out-Null }; " +
+           "function sc1 { sc.exe @args | Out-Null; if (`$LASTEXITCODE) { throw `"sc.exe `$args failed (`$LASTEXITCODE)`" } }; " +
+           "try { sc1 config `$n obj= `"NT SERVICE\`$n`" start= delayed-auto; sc1 privs `$n SeChangeNotifyPrivilege; " +
+           "sc1 failure `$n reset= 86400 actions= restart/60000; sc1 sdset `$n '$sddl' } " +
+           "catch { if (`$new) { sc.exe delete `$n | Out-Null }; throw }; " +
+           "Get-ScheduledTask '$TaskName' -ErrorAction SilentlyContinue | Where-Object { `$_.Actions[0].Arguments -eq '$a' } | Unregister-ScheduledTask -Confirm:`$false"
+}
+
 function Start-Manager {
     # From an administrator terminal the manager would inherit those rights. It does not need them,
     # and a normal terminal could not stop it later. A one-time task starts it with normal rights.
@@ -261,13 +429,6 @@ function Remove-StartupShortcut {
     if (-not (Test-Path -LiteralPath $Shortcut)) { return }
     # Leave it alone when it belongs to a copy in another folder.
     if ((New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut).Arguments -eq $ManagerArgs) { Remove-Item -LiteralPath $Shortcut -Force }
-}
-
-function Read-Answer([string]$Question, [string]$Default) {
-    # Without a person to ask (-NonInteractive) the default is taken.
-    try { $a = "$(Read-Host "$Question [$Default]")".Trim().Trim('"') } catch { return $Default }
-    if ($a) { return $a }
-    return $Default
 }
 
 function Test-FolderName([string]$Path) { return ($Path -match '^[A-Za-z]:\\[^;#*?"<>|]+$') }
@@ -346,7 +507,7 @@ function Find-NewModels([string]$Dir, $Known) {
 # ---------------------------------------------------------------------------
 $OldDir = ''
 $legacyDir = Join-Path $env:LOCALAPPDATA 'LlamaLan'
-if (-not $PSBoundParameters.ContainsKey('InstallDir') -and -not (Test-Path -LiteralPath $ConfigPath) -and
+if (-not $dirGiven -and -not (Test-Path -LiteralPath $ConfigPath) -and
     (Test-Path -LiteralPath (Join-Path $legacyDir 'data\config.json'))) { $OldDir = $legacyDir }
 elseif (Test-Path -LiteralPath (Join-Path $InstallDir 'Start-LlamaLan.cmd')) { $OldDir = $InstallDir }
 
@@ -396,15 +557,20 @@ if ($Uninstall) {
     Stop-Existing
     Remove-StartupShortcut
     $undo = @()
+    if ($serviceDir -eq $InstallDir) {
+        Set-ServiceAccess (Get-LocalConfig) -Remove
+        $undo += "sc.exe delete $ServiceName | Out-Null; if (`$LASTEXITCODE) { throw 'Could not delete the service' }"
+    }
     if (-not $NoFirewall -and (Test-Registered 'rule')) { $undo += "Remove-NetFirewallRule -Name '$RuleName'" }
     if (Test-Registered 'task') { $undo += "Unregister-ScheduledTask -TaskName '$TaskName' -Confirm:`$false" }
-    if ($undo) { [void](Invoke-Elevated ($undo -join '; ') 'Removing the firewall rule or startup task') }
+    if ($undo) { [void](Invoke-Elevated ($undo -join '; ') 'Removing the service, firewall rule or startup task') }
     foreach ($d in $BinDir, $AppDir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
     if (Test-Path -LiteralPath $StartCmd) { Remove-Item -LiteralPath $StartCmd -Force }
-    $note = " Settings and models are still in $InstallDir; run this again with -Uninstall -RemoveData to delete them."
+    $note = " Settings, keys (.env) and models are still in $InstallDir; run this again with -Uninstall -RemoveData to delete them."
     if ($RemoveData) {
         $note = ''
         Remove-Item -LiteralPath $DataDir -Recurse -Force
+        if (Test-Path -LiteralPath $EnvPath) { Remove-Item -LiteralPath $EnvPath -Force }
         # Only the default models folder is ours to delete; a folder you chose may hold other files.
         $own = Join-Path $InstallDir 'models'
         if (Test-Path -LiteralPath $own) { Remove-Item -LiteralPath $own -Recurse -Force }
@@ -421,9 +587,10 @@ if ($Uninstall) {
 # ---------------------------------------------------------------------------
 $source = Join-Path $PSScriptRoot 'app'
 $client = Join-Path $PSScriptRoot 'client\llama_share_client.py'
-foreach ($f in (Join-Path $source 'manager.ps1'), (Join-Path $source 'web\index.html'), $client) {
+foreach ($f in (Join-Path $source 'manager.ps1'), (Join-Path $source 'service.cs'), (Join-Path $source 'web\index.html'), $client) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Missing $f. Copy the whole llama-share folder, not only this script." }
 }
+if ($AppDir -eq $source) { throw "$InstallDir holds the installer itself. Choose another install folder." }
 $old = Get-LocalConfig
 if ($OldDir -and $OldDir -ne $InstallDir) {
     # Not moved yet: that happens after the new programs are in place.
@@ -482,6 +649,7 @@ if (-not $ModelsDir) {
 }
 $ModelsDir = Get-FullPath $ModelsDir
 if (-not (Test-FolderName $ModelsDir)) { throw 'The models folder must be a folder on a local or mapped drive, without ; or # in its name.' }
+if ($AutoStart -eq 'Service' -and (New-Object IO.DriveInfo($ModelsDir.Substring(0, 3))).DriveType -eq 'Network') { throw 'A service cannot use a mapped network drive. Choose a models folder on a local drive.' }
 [void][IO.Directory]::CreateDirectory($ModelsDir)
 Write-Host "  $ModelsDir"
 $newModels = @(Find-NewModels $ModelsDir $(if ($old) { $old.models }))
@@ -506,6 +674,21 @@ if (-not $Security) {
 $secure = $Security -eq 'On'
 if ($secure) { Write-Host '  Secure: admin token and API key are required.' }
 else { Write-Host '  Not secure: no admin token or API key is required.' -ForegroundColor Yellow }
+
+# Created once, then kept in .env. Only an explicit answer replaces them.
+$secrets = Read-Keys $(if ($OldDir) { $OldDir } else { $InstallDir })
+$newKeys = $false
+if ($secrets.adminToken -or $secrets.apiKey) {
+    Write-Step 'Admin token and API key'
+    if (-not $Keys) {
+        Write-Host '  They exist from an earlier run. With new ones, every program that uses the API key and every'
+        Write-Host '  saved GUI link needs the new values.'
+        do { $pick = Read-Answer '  Reuse the existing keys, or generate new ones? (R = reuse, N = new)' 'R' } until ($pick -match '^(r|reuse|n|new)$')
+        $Keys = if ($pick -match '^r') { 'Reuse' } else { 'Regenerate' }
+    }
+    $newKeys = $Keys -eq 'Regenerate'
+    if ($newKeys) { Write-Host '  New keys will be generated.' } else { Write-Host '  Reusing the existing keys.' }
+}
 
 if (-not $LlamaDir) {
 Write-Step 'Choosing a llama.cpp build'
@@ -614,31 +797,26 @@ Write-Step 'Installing the manager'
 if (Test-Path -LiteralPath $AppDir) { Remove-Item -LiteralPath $AppDir -Recurse -Force }
 Copy-Item -LiteralPath $source -Destination $AppDir -Recurse
 Copy-Item -LiteralPath $client -Destination $AppDir
-[IO.File]::WriteAllText($StartCmd, "@echo off`r`nstart `"`" /min `"$PowerShell`" $($ManagerArgs.Replace('%', '%%'))`r`n", [Text.Encoding]::Default)
+$startLine = "start `"`" /min `"$PowerShell`" $($ManagerArgs.Replace('%', '%%'))"
+if ($AutoStart -eq 'Service') { Build-Service; $startLine = "net start $ServiceName || pause" }
+[IO.File]::WriteAllText($StartCmd, "@echo off`r`n$startLine`r`n", [Text.Encoding]::Default)
 
 [void][IO.Directory]::CreateDirectory($DataDir)
-# data holds the keys: only this account, SYSTEM and administrators may read it.
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-& $icacls $DataDir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Could not protect $DataDir." }
-
-function New-Secret {
-    $b = New-Object byte[] 24
-    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
-    return ([BitConverter]::ToString($b) -replace '-').ToLowerInvariant()
-}
+Protect-Path $DataDir '(OI)(CI)'   # it may hold a Hugging Face token
+# The keys stay in .env without security too, so turning it on again brings the same ones back.
+foreach ($k in 'adminToken', 'apiKey') { if ($newKeys -or -not $secrets[$k]) { $secrets[$k] = New-Secret } }
+Save-Keys $secrets
+Write-Host "  The admin token and API key are in $EnvPath"
 $config = Get-LocalConfig   # read again: the manager was running until a moment ago
 if (-not $config) {
-    $config = [pscustomobject]@{ apiKey = (New-Secret); adminToken = (New-Secret); modelsMax = 4; memoryMargin = 0; hfToken = ''; allowedHosts = @(); models = @() }
+    $config = [pscustomobject]@{ modelsMax = 4; memoryMargin = 0; hfToken = ''; allowedHosts = @(); models = @() }
 }
 $build = $Tag; $usedBackend = $Backend
 if ($LlamaDir) { $build = 'existing'; $usedBackend = '' }
-# The keys stay in the file without security too, so turning it on again brings the same ones back.
 $values = @{ secure = $secure; bindAddress = $BindAddress; port = $Port; guiPort = $GuiPort; modelsDir = $ModelsDir; build = $build; backend = $usedBackend; llamaDir = "$LlamaDir" }
 foreach ($k in $values.Keys) { $config | Add-Member -NotePropertyName $k -NotePropertyValue $values[$k] -Force }
 if ($newModels) { $config.models = @(@($config.models) + $newModels | Where-Object { $_ }) }
-[IO.File]::WriteAllText($ConfigPath, (ConvertTo-Json -InputObject $config -Depth 8), $Utf8)
+Save-LocalConfig $config
 
 # ---------------------------------------------------------------------------
 # 4. System-wide models folder, firewall and autostart
@@ -656,7 +834,7 @@ if (-not $NoEnvironment) {
     }
 }
 if ($OldDir -and (Get-ScheduledTask -TaskName 'LlamaLan' -ErrorAction SilentlyContinue)) {
-    if (-not $PSBoundParameters.ContainsKey('AutoStart')) { $AutoStart = 'Boot' }
+    if (-not $PSBoundParameters.ContainsKey('AutoStart') -and $AutoStart -ne 'Service') { $AutoStart = 'Boot' }
     [void](Invoke-Elevated "Unregister-ScheduledTask -TaskName 'LlamaLan' -Confirm:`$false" 'Removing the old startup task')
 }
 if (-not $NoFirewall -and $OldDir -and (Get-NetFirewallRule -Name 'LlamaLan' -ErrorAction SilentlyContinue)) {
@@ -667,7 +845,17 @@ if (-not $NoFirewall -and $BindAddress -ne '127.0.0.1') {
     if (Invoke-Elevated (Get-FirewallScript @($Port, $GuiPort)) 'Opening the firewall') { Write-Host "  Ports $Port and $GuiPort are open to the local subnet." }
 }
 $later = 'It does not start by itself after a restart.'
-if (-not $PSBoundParameters.ContainsKey('AutoStart') -and (Test-Registered 'task')) {
+if ($serviceDir -eq $InstallDir -and $AutoStart -ne 'Service') {
+    if (Invoke-Elevated "sc.exe delete $ServiceName | Out-Null; if (`$LASTEXITCODE) { throw 'Could not delete the service' }" 'Removing the service') { Set-ServiceAccess $config -Remove }
+}
+if ($AutoStart -eq 'Service') {
+    Write-Step 'Installing the Windows service'
+    if (-not (Invoke-Elevated (Get-ServiceScript) 'Installing the service')) { throw 'The service was not installed, and llama-share is not running. Run the installer again and allow administrator rights, or choose not to install a service.' }
+    Set-ServiceAccess $config
+    Remove-StartupShortcut
+    $later = 'It is the Windows service LlamaShare and starts with Windows.'
+    Write-Host "  Service $ServiceName, running from $InstallDir"
+} elseif (-not $PSBoundParameters.ContainsKey('AutoStart') -and (Test-Registered 'task')) {
     $later = 'It also starts with Windows.'
     Write-Host '  Keeping the startup task from before.'
 } elseif ($AutoStart -eq 'Logon') {
@@ -691,12 +879,15 @@ if (-not $NoStart) {
     foreach ($p in $Port, $GuiPort) {
         if (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { throw "Port $p is already used by another program. Run the installer again with a different -Port or -GuiPort." }
     }
-    Start-Manager
+    if ($AutoStart -eq 'Service') {
+        $started = $false; try { Start-Service -Name $ServiceName -WarningAction SilentlyContinue; $started = $true } catch { }
+        if (-not $started -and -not (Invoke-Elevated "Start-Service -Name '$ServiceName'" 'Starting the service')) { throw "The service did not start. See $DataDir\service.log and the System log in Event Viewer." }
+    } else { Start-Manager }
     for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 700
-        try { $state = Invoke-Manager $config 'GET' '/api/state'; if ($state.server.state -eq 'running') { break } } catch { }
+        try { $state = Invoke-Manager $config $secrets.adminToken 'GET' '/api/state'; if ($state.server.state -eq 'running') { break } } catch { }
     }
-    if (-not $state) { throw "The manager did not start. See $DataDir\manager.log" }
+    if (-not $state) { throw "The manager did not start. See manager.log$(if ($AutoStart -eq 'Service') { ' and service.log' }) in $DataDir" }
     if ($state.server.state -ne 'running') { throw "llama-server did not start: $($state.server.error) See $DataDir\llama-server.err.log" }
     Write-Host '  Running.' -ForegroundColor Green
 }
@@ -710,9 +901,9 @@ $link = "http://${address}:$GuiPort/"
 $linkNote = 'No admin token is needed: anyone who can reach this address controls the server.'
 $keyNote = 'not needed (if a program insists on one, type anything)'
 if ($secure) {
-    $link += "#token=$($config.adminToken)"
+    $link += "#token=$($secrets.adminToken)"
     $linkNote = 'Anyone with that link controls the server, so keep it private.'
-    $keyNote = $config.apiKey
+    $keyNote = $secrets.apiKey
 }
 if ($state) {
     $now = @"

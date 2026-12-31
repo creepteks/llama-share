@@ -6,6 +6,7 @@
     Started by Install-LlamaShare.ps1 (and by its autostart entry). Windows PowerShell 5.1, no modules.
 
     - Keeps data\config.json (models + per-model settings) and generates data\presets.ini from it.
+    - Reads the admin token and API key from .env in the install folder.
     - Runs ONE llama-server in router mode. It starts one child llama-server per model and
       advertises all of them on one port.
     - Serves the GUI and its JSON API. Every /api call needs the admin token,
@@ -15,7 +16,10 @@
     test prompts) runs in background runspaces; only this loop changes the configuration.
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory = $true)][string]$InstallDir)
+param(
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [string]$StopEvent   # set by the Windows service (service.cs) when it has to stop
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -26,6 +30,7 @@ $ProgressPreference = 'SilentlyContinue'
 $InstallDir  = [IO.Path]::GetFullPath($InstallDir)
 $DataDir     = Join-Path $InstallDir 'data'
 $ConfigPath  = Join-Path $DataDir 'config.json'
+$EnvPath     = Join-Path $InstallDir '.env'
 $PresetPath  = Join-Path $DataDir 'presets.ini'
 $PidPath     = Join-Path $DataDir 'llama-server.pid'
 $ManagerLog  = Join-Path $DataDir 'manager.log'
@@ -140,7 +145,18 @@ function Invoke-Json([string]$Method, [string]$Url, $Body, [string]$Bearer, [int
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+function Read-EnvFile([string]$Path) {
+    # NAME=value lines. The same function is in Install-LlamaShare.ps1.
+    $values = @{}
+    if (-not [IO.File]::Exists($Path)) { return $values }
+    foreach ($line in [IO.File]::ReadAllLines($Path, $Utf8)) {
+        if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') { $values[$Matches[1]] = $Matches[2].Trim('"', "'") }
+    }
+    return $values
+}
+
 function Read-Config {
+    $keys = Read-EnvFile $EnvPath
     $raw = ConvertFrom-Json ([IO.File]::ReadAllText($ConfigPath, $Utf8))
     $models = New-Object Collections.ArrayList
     foreach ($m in @(Get-Prop $raw 'models' @())) {
@@ -153,19 +169,27 @@ function Read-Config {
             source = [string](Get-Prop $m 'source' ''); settings = $set
         })
     }
+    $secure = [bool](Get-Prop $raw 'secure' $true)   # anything but a plain false keeps the token and key required
+    if ($secure -and -not ($keys['LLAMA_SHARE_ADMIN_TOKEN'] -and $keys['LLAMA_SHARE_API_KEY'])) {
+        throw "LLAMA_SHARE_ADMIN_TOKEN or LLAMA_SHARE_API_KEY is missing in $EnvPath. Run the installer again."
+    }
     return @{
         bindAddress = [string]$raw.bindAddress; port = [int]$raw.port; guiPort = [int]$raw.guiPort
-        apiKey = [string]$raw.apiKey; adminToken = [string]$raw.adminToken; modelsDir = [string]$raw.modelsDir
+        apiKey = [string]$keys['LLAMA_SHARE_API_KEY']; adminToken = [string]$keys['LLAMA_SHARE_ADMIN_TOKEN']; modelsDir = [string]$raw.modelsDir
         build = [string](Get-Prop $raw 'build' ''); backend = [string](Get-Prop $raw 'backend' '')
         llamaDir = [string](Get-Prop $raw 'llamaDir' '')
         modelsMax = [int](Get-Prop $raw 'modelsMax' 4); memoryMargin = [int](Get-Prop $raw 'memoryMargin' 0)
-        secure = [bool](Get-Prop $raw 'secure' $true)   # anything but a plain false keeps the token and key required
+        secure = $secure
         hfToken = [string](Get-Prop $raw 'hfToken' ''); allowedHosts = @(Get-Prop $raw 'allowedHosts' @())
         models = $models
     }
 }
 
-function Save-Config($c) { Write-FileAtomic $ConfigPath (ConvertTo-Json -InputObject $c -Depth 8) }
+function Save-Config($c) {
+    # The keys belong in .env only.
+    $copy = $c.Clone(); $copy.Remove('apiKey'); $copy.Remove('adminToken')
+    Write-FileAtomic $ConfigPath (ConvertTo-Json -InputObject $copy -Depth 8)
+}
 
 function Get-PresetText($c) {
     $sb = New-Object Text.StringBuilder
@@ -283,7 +307,7 @@ function New-ModelId([string]$Path) {
 # ---------------------------------------------------------------------------
 # llama-server process
 # ---------------------------------------------------------------------------
-$Config = Read-Config
+try { $Config = Read-Config } catch { Write-Log "cannot start: $($_.Exception.Message)"; exit 1 }
 $Srv = @{ proc = $null; wanted = $true; error = ''; restarts = 0; startedAt = [DateTime]::MinValue; retryAt = [DateTime]::MinValue
           models = @(); polledAt = [DateTime]::MinValue; ready = $false; live = @{} }
 $Jobs = New-Object Collections.ArrayList
@@ -948,6 +972,8 @@ $listener.ExclusiveAddressUse = $true
 try { $listener.Start(); Protect-Socket $listener.Server } catch { Write-Log "cannot listen on port $($Config.guiPort): $($_.Exception.Message)"; exit 1 }
 Write-Log "GUI on $($Config.bindAddress):$($Config.guiPort), manager pid $PID"
 
+$stopSignal = $null
+if ($StopEvent) { $stopSignal = [Threading.EventWaitHandle]::OpenExisting($StopEvent) }
 $Running = $true
 $conns = New-Object Collections.ArrayList
 $nextTick = Get-Date
@@ -969,6 +995,7 @@ try {
             try { Complete-Jobs; Watch-Llama } catch { Write-Log "tick: $($_.Exception.Message)" }
             $nextTick = (Get-Date).AddMilliseconds(500)
         }
+        if ($stopSignal -and $stopSignal.WaitOne(0)) { $Running = $false }
         if (-not $busy) { Start-Sleep -Milliseconds 15 }
     }
 } finally {
